@@ -762,26 +762,15 @@ for (const id of readdirSync(inDir).sort()) {
   puzzles.push(p);
 }
 
-const unsolved = puzzles
-  .filter((p) => !p.solved)
-  .map((p) => ({ p, sat: buildCNF(p) }))
-  .sort((a, b) => a.sat.numVars - b.sat.numVars);
-
-// Pass A: quick deterministic budget on all unsolved puzzles
-for (const item of unsolved) {
-  if (item.sat.solve(8000)) {
-    for (let c = 0; c < item.p.N; c++) item.p.grid[c] = item.sat.assign[c + 1] === 1 ? 1 : 2;
-    item.p.solved = true;
+const unsolved = puzzles.filter((p) => !p.solved).sort((a, b) => a.N - b.N);
+for (let ui = 0; ui < unsolved.length; ui++) {
+  const p = unsolved[ui];
+  let sat: CDCL | null = buildCNF(p);
+  if (sat.solve(ui === 0 ? 80000 : 8000)) {
+    for (let c = 0; c < p.N; c++) p.grid[c] = sat.assign[c + 1] === 1 ? 1 : 2;
+    p.solved = true;
   }
-}
-
-// Pass B: larger deterministic budget on the smallest unsolved puzzle
-const stillUnsolved = unsolved.filter((x) => !x.p.solved);
-for (const item of stillUnsolved.slice(0, 1)) {
-  if (item.sat.solve(80000)) {
-    for (let c = 0; c < item.p.N; c++) item.p.grid[c] = item.sat.assign[c + 1] === 1 ? 1 : 2;
-    item.p.solved = true;
-  }
+  sat = null;
 }
 
 for (const p of puzzles) {
