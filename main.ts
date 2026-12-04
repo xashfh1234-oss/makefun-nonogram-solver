@@ -233,31 +233,43 @@ function solveFP1(p: PuzzleData, maxProps: number): Uint8Array | null {
 
 class CDCL {
   numVars: number;
-  clauses: Int32Array[] = [];
+  clauses: (Int32Array | null)[] = [];
+  lbd: number[] = [];
   watches: number[][];
+  binWatches: number[][];
   assign: Int8Array;
   level: Int32Array;
   reason: Int32Array;
+  binReason: Int32Array;
   trail: number[] = [];
   trailLim: number[] = [];
   qhead = 0;
   activity: Float64Array;
   varInc = 1.0;
   seen: Uint8Array;
+  seenLvl: Uint32Array;
+  lvlStamp = 0;
   phase: Int8Array;
   unsat = false;
   heap: Int32Array;
   heapPos: Int32Array;
   heapLen = 0;
+  origClauses = -1;
+  reduceLimit = 2000;
+  conflBin0 = -1;
+  conflBin1 = -1;
 
   constructor(numVars: number) {
     this.numVars = numVars;
     this.watches = Array.from({ length: (numVars + 1) * 2 }, () => []);
+    this.binWatches = Array.from({ length: (numVars + 1) * 2 }, () => []);
     this.assign = new Int8Array(numVars + 1).fill(-1);
     this.level = new Int32Array(numVars + 1);
     this.reason = new Int32Array(numVars + 1).fill(-1);
+    this.binReason = new Int32Array(numVars + 1).fill(-1);
     this.activity = new Float64Array(numVars + 1);
     this.seen = new Uint8Array(numVars + 1);
+    this.seenLvl = new Uint32Array(numVars + 1);
     this.phase = new Int8Array(numVars + 1);
     this.heap = new Int32Array(numVars + 1);
     this.heapPos = new Int32Array(numVars + 1).fill(-1);
@@ -326,7 +338,7 @@ class CDCL {
     return a < 0 ? -1 : a ^ (lit & 1);
   }
 
-  enqueue(lit: number, rsn: number): boolean {
+  enqueue(lit: number, rsn: number, binLit = -1): boolean {
     const v = lit >> 1;
     const s = 1 ^ (lit & 1);
     const cur = this.assign[v];
@@ -334,6 +346,7 @@ class CDCL {
     this.assign[v] = s;
     this.level[v] = this.trailLim.length;
     this.reason[v] = rsn;
+    this.binReason[v] = binLit;
     this.phase[v] = s;
     this.trail.push(lit);
     return true;
@@ -358,28 +371,58 @@ class CDCL {
       }
       return true;
     }
+    if (c.length === 2) {
+      this.binWatches[c[0]].push(c[1]);
+      this.binWatches[c[1]].push(c[0]);
+      return true;
+    }
     const ci = this.clauses.length;
     this.clauses.push(Int32Array.from(c));
-    this.watches[c[0]].push(ci);
-    this.watches[c[1]].push(ci);
+    this.lbd.push(0);
+    this.watches[c[0]].push(ci, c[1]);
+    this.watches[c[1]].push(ci, c[0]);
     return true;
   }
 
   propagate(): number {
+    this.conflBin0 = -1;
     while (this.qhead < this.trail.length) {
       const p = this.trail[this.qhead++];
       const falseLit = p ^ 1;
+      const bw = this.binWatches[falseLit];
+      for (let i = 0; i < bw.length; i++) {
+        const other = bw[i];
+        const vo = this.val(other);
+        if (vo === 0) {
+          this.conflBin0 = falseLit;
+          this.conflBin1 = other;
+          return -2;
+        }
+        if (vo === -1) this.enqueue(other, -2, falseLit);
+      }
       const ws = this.watches[falseLit];
       let i = 0;
       while (i < ws.length) {
         const ci = ws[i];
+        const blocker = ws[i + 1];
+        if (this.val(blocker) === 1) {
+          i += 2;
+          continue;
+        }
         const c = this.clauses[ci];
+        if (!c) {
+          ws[i] = ws[ws.length - 2];
+          ws[i + 1] = ws[ws.length - 1];
+          ws.length -= 2;
+          continue;
+        }
         if (c[0] === falseLit) {
           c[0] = c[1];
           c[1] = falseLit;
         }
         if (this.val(c[0]) === 1) {
-          i++;
+          ws[i + 1] = c[0];
+          i += 2;
           continue;
         }
         let found = false;
@@ -387,9 +430,10 @@ class CDCL {
           if (this.val(c[k]) !== 0) {
             c[1] = c[k];
             c[k] = falseLit;
-            this.watches[c[1]].push(ci);
-            ws[i] = ws[ws.length - 1];
-            ws.pop();
+            this.watches[c[1]].push(ci, c[0]);
+            ws[i] = ws[ws.length - 2];
+            ws[i + 1] = ws[ws.length - 1];
+            ws.length -= 2;
             found = true;
             break;
           }
@@ -397,7 +441,7 @@ class CDCL {
         if (found) continue;
         if (this.val(c[0]) === 0) return ci;
         this.enqueue(c[0], ci);
-        i++;
+        i += 2;
       }
     }
     return -1;
@@ -426,23 +470,37 @@ class CDCL {
     this.qhead = this.trail.length;
   }
 
-  analyze(confl: number): [number[], number] {
+  analyze(confl: number): [number[], number, number] {
     const learnt = [-1];
     let pathC = 0;
     let p = -1;
     let idx = this.trail.length - 1;
     const curLvl = this.trailLim.length;
     do {
-      const c = this.clauses[confl];
-      const start = p === -1 ? 0 : 1;
-      for (let j = start; j < c.length; j++) {
-        const q = c[j];
-        const v = q >> 1;
-        if (!this.seen[v] && this.level[v] > 0) {
-          this.seen[v] = 1;
-          this.bump(v);
-          if (this.level[v] >= curLvl) pathC++;
-          else learnt.push(q);
+      if (confl === -2) {
+        const q = p === -1 ? this.conflBin0 : this.binReason[p >> 1];
+        const lits = p === -1 ? [this.conflBin0, this.conflBin1] : [q];
+        for (const lit of lits) {
+          const v = lit >> 1;
+          if (!this.seen[v] && this.level[v] > 0) {
+            this.seen[v] = 1;
+            this.bump(v);
+            if (this.level[v] >= curLvl) pathC++;
+            else learnt.push(lit);
+          }
+        }
+      } else {
+        const c = this.clauses[confl]!;
+        const start = p === -1 ? 0 : 1;
+        for (let j = start; j < c.length; j++) {
+          const q = c[j];
+          const v = q >> 1;
+          if (!this.seen[v] && this.level[v] > 0) {
+            this.seen[v] = 1;
+            this.bump(v);
+            if (this.level[v] >= curLvl) pathC++;
+            else learnt.push(q);
+          }
         }
       }
       while (!this.seen[this.trail[idx--] >> 1]);
@@ -464,7 +522,40 @@ class CDCL {
       learnt[maxI] = tmp;
       btLvl = this.level[learnt[1] >> 1];
     }
-    return [learnt, btLvl];
+    this.lvlStamp++;
+    let lbdVal = 0;
+    for (let j = 0; j < learnt.length; j++) {
+      const lv = this.level[learnt[j] >> 1];
+      if (lv > 0 && this.seenLvl[lv] !== this.lvlStamp) {
+        this.seenLvl[lv] = this.lvlStamp;
+        lbdVal++;
+      }
+    }
+    return [learnt, btLvl, lbdVal];
+  }
+
+  reduceDB() {
+    const cands: number[] = [];
+    for (let ci = this.origClauses; ci < this.clauses.length; ci++) {
+      const c = this.clauses[ci];
+      if (!c || this.lbd[ci] <= 2) continue;
+      if (this.reason[c[0] >> 1] === ci) continue;
+      cands.push(ci);
+    }
+    cands.sort((a, b) => this.lbd[b] - this.lbd[a]);
+    const delCount = cands.length >> 1;
+    for (let i = 0; i < delCount; i++) this.clauses[cands[i]] = null;
+    for (let l = 0; l < this.watches.length; l++) {
+      const ws = this.watches[l];
+      let j = 0;
+      for (let i = 0; i < ws.length; i += 2) {
+        if (this.clauses[ws[i]]) {
+          ws[j++] = ws[i];
+          ws[j++] = ws[i + 1];
+        }
+      }
+      ws.length = j;
+    }
   }
 
   pickBranch(): number {
@@ -477,6 +568,7 @@ class CDCL {
 
   solve(maxConflicts: number): boolean {
     if (this.unsat) return false;
+    if (this.origClauses < 0) this.origClauses = this.clauses.length;
     let conflicts = 0;
     let restIdx = 0;
     const luby = (x: number) => {
@@ -490,23 +582,32 @@ class CDCL {
 
     while (true) {
       const confl = this.propagate();
-      if (confl >= 0) {
+      if (confl !== -1) {
         conflicts++;
         conflSinceRestart++;
         if (this.trailLim.length === 0) return false;
         if (conflicts >= maxConflicts) return false;
-        const [learnt, btLvl] = this.analyze(confl);
+        const [learnt, btLvl, lbdVal] = this.analyze(confl);
         this.backtrack(btLvl);
         if (learnt.length === 1) {
           this.enqueue(learnt[0], -1);
+        } else if (learnt.length === 2) {
+          this.binWatches[learnt[0]].push(learnt[1]);
+          this.binWatches[learnt[1]].push(learnt[0]);
+          this.enqueue(learnt[0], -2, learnt[1]);
         } else {
           const ci = this.clauses.length;
           this.clauses.push(Int32Array.from(learnt));
-          this.watches[learnt[0]].push(ci);
-          this.watches[learnt[1]].push(ci);
+          this.lbd.push(lbdVal);
+          this.watches[learnt[0]].push(ci, learnt[1]);
+          this.watches[learnt[1]].push(ci, learnt[0]);
           this.enqueue(learnt[0], ci);
         }
         this.varInc *= 1.05;
+        if (conflicts >= this.reduceLimit) {
+          this.reduceDB();
+          this.reduceLimit += 500;
+        }
         if (conflSinceRestart >= nextRestart) {
           this.backtrack(0);
           restIdx++;
@@ -668,7 +769,7 @@ const unsolved = puzzles
 
 // Pass A: quick deterministic budget on all unsolved puzzles
 for (const item of unsolved) {
-  if (item.sat.solve(3000)) {
+  if (item.sat.solve(8000)) {
     for (let c = 0; c < item.p.N; c++) item.p.grid[c] = item.sat.assign[c + 1] === 1 ? 1 : 2;
     item.p.solved = true;
   }
@@ -677,7 +778,7 @@ for (const item of unsolved) {
 // Pass B: larger deterministic budget on the smallest unsolved puzzle
 const stillUnsolved = unsolved.filter((x) => !x.p.solved);
 for (const item of stillUnsolved.slice(0, 1)) {
-  if (item.sat.solve(25000)) {
+  if (item.sat.solve(80000)) {
     for (let c = 0; c < item.p.N; c++) item.p.grid[c] = item.sat.assign[c + 1] === 1 ? 1 : 2;
     item.p.solved = true;
   }
